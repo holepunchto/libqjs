@@ -392,6 +392,9 @@ add_test_executables(
   set-named-property.c
   set-property.c
   set-prototype.c
+  stack-emptied-call-function.c
+  stack-emptied-nested.c
+  stack-emptied-resolve-deferred.c
   symbol-for.c
   terminate-execution.c
   terminate-execution-call-api.c

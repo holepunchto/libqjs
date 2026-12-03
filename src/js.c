@@ -123,6 +123,9 @@ struct js_env_s {
     js_unhandled_rejection_cb unhandled_rejection;
     void *unhandled_rejection_data;
 
+    js_stack_emptied_cb stack_emptied;
+    void *stack_emptied_data;
+
     js_dynamic_import_cb dynamic_import;
     void *dynamic_import_data;
   } callbacks;
@@ -716,6 +719,26 @@ js__on_promise_rejection(JSContext *context, JSValueConst promise, JSValueConst 
   }
 }
 
+static inline bool
+js__is_terminating(js_env_t *env) {
+  if (!JS_HasException(env->context)) return false;
+
+  JSValue error = JS_GetException(env->context);
+
+  bool terminating = JS_IsUncatchableError(error);
+
+  JS_Throw(env->context, error);
+
+  return terminating;
+}
+
+static inline void
+js__stack_emptied(js_env_t *env) {
+  if (env->callbacks.stack_emptied == NULL) return;
+
+  env->callbacks.stack_emptied(env, env->callbacks.stack_emptied_data);
+}
+
 static inline void
 js__run_microtasks(js_env_t *env) {
   int err;
@@ -788,6 +811,8 @@ js__run_microtasks(js_env_t *env) {
   env->depth--;
 
   if (!JS_IsUninitialized(exception)) JS_Throw(env->context, exception);
+
+  if (env->depth == 0 && !js__is_terminating(env)) js__stack_emptied(env);
 }
 
 // Leave JavaScript entered by a call made with libjs, performing a checkpoint
@@ -801,7 +826,13 @@ js__finish_call(js_env_t *env, bool threw) {
 
   if (env->depth > 0) return threw || JS_HasException(env->context);
 
+  // The uncaught exception handler takes the exception that marks execution as
+  // terminating, so it is checked for first.
+  bool terminating = js__is_terminating(env);
+
   if (JS_HasException(env->context)) js__uncaught_exception(env, JS_GetException(env->context));
+
+  if (!terminating) js__stack_emptied(env);
 
   // With no JavaScript left on the stack, finalizers may run as they would
   // after a collection.
@@ -1268,6 +1299,9 @@ js_create_env(uv_loop_t *loop, js_platform_t *platform, const js_env_options_t *
   env->callbacks.unhandled_rejection = NULL;
   env->callbacks.unhandled_rejection_data = NULL;
 
+  env->callbacks.stack_emptied = NULL;
+  env->callbacks.stack_emptied_data = NULL;
+
   env->callbacks.dynamic_import = NULL;
   env->callbacks.dynamic_import_data = NULL;
 
@@ -1391,6 +1425,14 @@ int
 js_on_unhandled_rejection(js_env_t *env, js_unhandled_rejection_cb cb, void *data) {
   env->callbacks.unhandled_rejection = cb;
   env->callbacks.unhandled_rejection_data = data;
+
+  return 0;
+}
+
+int
+js_on_stack_emptied(js_env_t *env, js_stack_emptied_cb cb, void *data) {
+  env->callbacks.stack_emptied = cb;
+  env->callbacks.stack_emptied_data = data;
 
   return 0;
 }
@@ -2285,7 +2327,11 @@ js_run_module(js_env_t *env, js_module_t *module, js_value_t **result) {
     if (env->depth) {
       JS_Throw(env->context, error);
     } else {
+      bool terminating = JS_IsUncatchableError(error);
+
       js__uncaught_exception(env, error);
+
+      if (!terminating) js__stack_emptied(env);
     }
 
     return js__error(env);
@@ -2308,6 +2354,8 @@ js_run_module(js_env_t *env, js_module_t *module, js_value_t **result) {
   }
 
   module->state = js_module_evaluated;
+
+  if (env->depth == 0) js__stack_emptied(env);
 
   if (result == NULL) JS_FreeValue(env->context, value);
   else {
